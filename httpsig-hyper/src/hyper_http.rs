@@ -7,12 +7,23 @@ use httpsig::prelude::{
   },
 };
 use indexmap::{IndexMap, IndexSet};
-use std::{future::Future, str::FromStr};
+use std::{borrow::Cow, future::Future, str::FromStr};
 
 /// A type alias for the signature name
 type SignatureName = String;
 /// A type alias for the key id in base 64
 type KeyId = String;
+
+/// Request extension that specifies the URI scheme used to reconstruct the target URI
+/// of an HTTP/1.0 request whose request-target lacks a scheme and authority.
+///
+/// Hyper delivers HTTP/1.0 requests with an origin-form request-target (e.g. `/path`)
+/// and the authority in the `Host` header instead of the request URI. Because
+/// `http::Request` carries no connection-level TLS information, the reconstructed URI
+/// defaults to the `http` scheme. Insert this extension into the request before signing
+/// or verifying to select another scheme (e.g. `https`) for HTTP/1.0 requests.
+#[derive(Clone, Debug)]
+pub struct TargetUriScheme(pub http::uri::Scheme);
 
 /* --------------------------------------- */
 /// A trait about the http message signature common to both request and response
@@ -675,6 +686,50 @@ enum RequestOrResponse<'a, B> {
   Response(&'a Response<B>),
 }
 
+/// Reconstruct the effective target URI of an HTTP/1.0 request whose request URI lacks
+/// a scheme or authority (origin-form request-target).
+///
+/// Hyper keeps the authority of HTTP/1.x requests in the `Host` header instead of the
+/// request URI. For HTTP/1.0 only, combine the missing URI components with the `Host`
+/// header and the scheme from [`TargetUriScheme`] (defaulting to `http`) so that
+/// derived components such as `@target-uri` are computed from the full target URI.
+/// Returns `None` when the request is not HTTP/1.0, already has both scheme and
+/// authority, or the authority is missing from the URI and the `Host` header is
+/// missing, duplicated, or invalid.
+fn effective_request_uri<B>(req: &Request<B>) -> Option<http::Uri> {
+  if req.version() != http::Version::HTTP_10 {
+    return None;
+  }
+  let uri = req.uri();
+  let missing_scheme = uri.scheme().is_none();
+  let missing_authority = uri.authority().is_none();
+  if !missing_scheme && !missing_authority {
+    return None;
+  }
+
+  let mut parts = uri.clone().into_parts();
+  if missing_scheme {
+    let scheme = req
+      .extensions()
+      .get::<TargetUriScheme>()
+      .map(|s| s.0.clone())
+      .unwrap_or(http::uri::Scheme::HTTP);
+    parts.scheme = Some(scheme);
+  }
+  if missing_authority {
+    // Only accept a single valid Host value; multiple Host headers are ambiguous
+    // (RFC 9110 §7.2) and picking one would make verification depend on which value
+    // an application considers authoritative.
+    let mut values = req.headers().get_all(http::header::HOST).iter();
+    let host = values.next()?.to_str().ok()?;
+    if values.next().is_some() || host.contains('@') {
+      return None;
+    }
+    parts.authority = Some(host.parse::<http::uri::Authority>().ok()?);
+  }
+  http::Uri::from_parts(parts).ok()
+}
+
 impl<B> RequestOrResponse<'_, B> {
   fn method(&self) -> HyperSigResult<&http::Method> {
     match self {
@@ -685,9 +740,12 @@ impl<B> RequestOrResponse<'_, B> {
     }
   }
 
-  fn uri(&self) -> HyperSigResult<&http::Uri> {
+  fn uri(&self) -> HyperSigResult<Cow<'_, http::Uri>> {
     match self {
-      RequestOrResponse::Request(req) => Ok(req.uri()),
+      RequestOrResponse::Request(req) => Ok(match effective_request_uri(req) {
+        Some(uri) => Cow::Owned(uri),
+        None => Cow::Borrowed(req.uri()),
+      }),
       _ => Err(HyperSigError::InvalidComponentName("`uri` is only for request".to_string())),
     }
   }
@@ -858,24 +916,23 @@ fn extract_derived_component<B>(
     DerivedComponentName::TargetUri => vec![req_or_res.uri()?.to_string()],
     DerivedComponentName::Authority => vec![req_or_res.uri()?.authority().map(|s| s.to_string()).unwrap_or("".to_string())],
     DerivedComponentName::Scheme => vec![req_or_res.uri()?.scheme_str().unwrap_or("").to_string()],
-    DerivedComponentName::RequestTarget => match *req_or_res.method()? {
-      http::Method::CONNECT => vec![req_or_res.uri()?.authority().map(|s| s.to_string()).unwrap_or("".to_string())],
-      http::Method::OPTIONS => vec!["*".to_string()],
-      _ => vec![
-        req_or_res
-          .uri()?
-          .path_and_query()
-          .map(|s| s.to_string())
-          .unwrap_or("".to_string()),
-      ],
-    },
-    DerivedComponentName::Path => vec![{
-      let p = req_or_res.uri()?.path();
-      if p.is_empty() { "/".to_string() } else { p.to_string() }
-    }],
+    DerivedComponentName::RequestTarget => {
+      let uri = req_or_res.uri()?;
+      match *req_or_res.method()? {
+        http::Method::CONNECT => vec![uri.authority().map(|s| s.to_string()).unwrap_or("".to_string())],
+        http::Method::OPTIONS => vec!["*".to_string()],
+        _ => vec![uri.path_and_query().map(|s| s.to_string()).unwrap_or("".to_string())],
+      }
+    }
+    DerivedComponentName::Path => {
+      let uri = req_or_res.uri()?;
+      let p = uri.path();
+      vec![if p.is_empty() { "/".to_string() } else { p.to_string() }]
+    }
     DerivedComponentName::Query => vec![req_or_res.uri()?.query().map(|v| format!("?{v}")).unwrap_or("?".to_string())],
     DerivedComponentName::QueryParam => {
-      let query = req_or_res.uri()?.query().unwrap_or("");
+      let uri = req_or_res.uri()?;
+      let query = uri.query().unwrap_or("");
       query
         .split('&')
         .filter(|s| !s.is_empty())

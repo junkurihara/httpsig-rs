@@ -641,3 +641,239 @@ async fn test_response_rejects_derived_component_without_req() {
     .await;
   assert!(result.is_err(), "expected Err when using `@method` without `req` on response");
 }
+
+// ---- Issue #32: @target-uri for HTTP/1.0 requests with Host header ----
+
+const HTTP10_DATE: &str = "Sun, 09 May 2021 18:30:00 GMT";
+
+fn empty_body() -> BoxBody {
+  Full::new(bytes::Bytes::new()).map_err(|never| match never {}).boxed()
+}
+
+fn build_http10_request(uri: &str, host: Option<&str>) -> Request<BoxBody> {
+  let mut builder = Request::builder()
+    .method("GET")
+    .version(http::Version::HTTP_10)
+    .uri(uri)
+    .header("date", HTTP10_DATE);
+  if let Some(host) = host {
+    builder = builder.header("host", host);
+  }
+  builder.body(empty_body()).unwrap()
+}
+
+#[test]
+fn test_http10_target_uri_from_host_header() {
+  let req = build_http10_request("/path?foo=bar&id=123", Some("example.com:8080"));
+  let req_or_res = RequestOrResponse::Request(&req);
+
+  let id = HttpMessageComponentId::try_from("@target-uri").unwrap();
+  assert_eq!(
+    extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+    "\"@target-uri\": http://example.com:8080/path?foo=bar&id=123"
+  );
+
+  let id = HttpMessageComponentId::try_from("@authority").unwrap();
+  assert_eq!(
+    extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+    "\"@authority\": example.com:8080"
+  );
+
+  let id = HttpMessageComponentId::try_from("@scheme").unwrap();
+  assert_eq!(
+    extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+    "\"@scheme\": http"
+  );
+
+  let id = HttpMessageComponentId::try_from("@path").unwrap();
+  assert_eq!(
+    extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+    "\"@path\": /path"
+  );
+}
+
+#[test]
+fn test_http10_target_uri_scheme_extension() {
+  let mut req = build_http10_request("/path", Some("example.com"));
+  req.extensions_mut().insert(TargetUriScheme(http::uri::Scheme::HTTPS));
+  let req_or_res = RequestOrResponse::Request(&req);
+
+  let id = HttpMessageComponentId::try_from("@target-uri").unwrap();
+  assert_eq!(
+    extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+    "\"@target-uri\": https://example.com/path"
+  );
+
+  let id = HttpMessageComponentId::try_from("@scheme").unwrap();
+  assert_eq!(
+    extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+    "\"@scheme\": https"
+  );
+}
+
+#[test]
+fn test_http10_target_uri_verifies_signature_from_absolute_uri() {
+  let secret_key = SecretKey::from_pem(&AlgorithmName::Ed25519, EDDSA_SECRET_KEY).unwrap();
+  let public_key = PublicKey::from_pem(&AlgorithmName::Ed25519, EDDSA_PUBLIC_KEY).unwrap();
+  let covered = ["@method", "@target-uri", "date"];
+  let covered_components = covered
+    .iter()
+    .map(|v| HttpMessageComponentId::try_from(*v))
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+  let mut signature_params = HttpSignatureParams::try_new(&covered_components).unwrap();
+  signature_params.set_key_info(&secret_key);
+
+  // The signer signs using the full target URI of the request.
+  let mut signed_req = Request::builder()
+    .method("GET")
+    .version(http::Version::HTTP_10)
+    .uri("http://example.com/path?foo=bar")
+    .header("date", HTTP10_DATE)
+    .body(empty_body())
+    .unwrap();
+  signed_req
+    .set_message_signature_sync(&signature_params, &secret_key, Some("sig1"))
+    .unwrap();
+
+  // A hyper server receiving the HTTP/1.0 request sees an origin-form URI and a Host header.
+  let mut received_req = build_http10_request("/path?foo=bar", Some("example.com"));
+  for header in ["signature-input", "signature"] {
+    for value in signed_req.headers().get_all(header) {
+      received_req.headers_mut().append(header, value.clone());
+    }
+  }
+
+  let verification = received_req.verify_message_signature_sync(&public_key, None);
+  assert!(
+    verification.is_ok(),
+    "HTTP/1.0 @target-uri signature verification failed: {:?}",
+    verification.err()
+  );
+  assert_eq!(verification.unwrap(), "sig1");
+}
+
+#[test]
+fn test_http10_target_uri_sign_verify_origin_form() {
+  let mut req = build_http10_request("/path?foo=bar", Some("example.com"));
+  let secret_key = SecretKey::from_pem(&AlgorithmName::Ed25519, EDDSA_SECRET_KEY).unwrap();
+  let public_key = PublicKey::from_pem(&AlgorithmName::Ed25519, EDDSA_PUBLIC_KEY).unwrap();
+  let covered = ["@method", "@target-uri", "@authority", "@scheme", "date"];
+  let covered_components = covered
+    .iter()
+    .map(|v| HttpMessageComponentId::try_from(*v))
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+  let mut signature_params = HttpSignatureParams::try_new(&covered_components).unwrap();
+  signature_params.set_key_info(&secret_key);
+
+  req
+    .set_message_signature_sync(&signature_params, &secret_key, Some("sig1"))
+    .unwrap();
+
+  let signature_input = req.headers().get("signature-input").unwrap().to_str().unwrap();
+  assert!(signature_input.starts_with(r##"sig1=("@method" "@target-uri" "@authority" "@scheme" "date")"##));
+
+  let req_or_res = RequestOrResponse::Request(&req);
+  let id = HttpMessageComponentId::try_from("@target-uri").unwrap();
+  assert_eq!(
+    extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+    "\"@target-uri\": http://example.com/path?foo=bar"
+  );
+
+  let verification = req.verify_message_signature_sync(&public_key, None);
+  assert!(
+    verification.is_ok(),
+    "HTTP/1.0 @target-uri signature verification failed: {:?}",
+    verification.err()
+  );
+  assert_eq!(verification.unwrap(), "sig1");
+}
+
+#[test]
+fn test_http11_and_http2_target_uri_unchanged() {
+  for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+    let req = Request::builder()
+      .method("GET")
+      .version(version)
+      .uri("https://example.com/path?foo=bar")
+      .header("host", "other.example")
+      .body(empty_body())
+      .unwrap();
+    let req_or_res = RequestOrResponse::Request(&req);
+    let id = HttpMessageComponentId::try_from("@target-uri").unwrap();
+    assert_eq!(
+      extract_derived_component(&req_or_res, &id).unwrap().to_string(),
+      "\"@target-uri\": https://example.com/path?foo=bar"
+    );
+  }
+}
+
+#[test]
+fn test_http10_target_uri_edge_cases() {
+  let target_uri = |req: &Request<BoxBody>| {
+    let req_or_res = RequestOrResponse::Request(req);
+    let id = HttpMessageComponentId::try_from("@target-uri").unwrap();
+    extract_derived_component(&req_or_res, &id).unwrap().to_string()
+  };
+
+  // An absolute-form URI takes precedence over the Host header.
+  let req = Request::builder()
+    .method("GET")
+    .version(http::Version::HTTP_10)
+    .uri("https://example.com/path")
+    .header("host", "other.example")
+    .body(empty_body())
+    .unwrap();
+  assert_eq!(target_uri(&req), "\"@target-uri\": https://example.com/path");
+
+  // Missing, invalid, or duplicate Host headers leave the request URI unchanged
+  // without panicking or introducing a new error.
+  let req = build_http10_request("/path", None);
+  assert_eq!(target_uri(&req), "\"@target-uri\": /path");
+
+  let req = build_http10_request("/path", Some("example.com/path"));
+  assert_eq!(target_uri(&req), "\"@target-uri\": /path");
+
+  let req = Request::builder()
+    .method("GET")
+    .version(http::Version::HTTP_10)
+    .uri("/path")
+    .header("host", "example.com")
+    .header("host", "other.example")
+    .body(empty_body())
+    .unwrap();
+  assert_eq!(target_uri(&req), "\"@target-uri\": /path");
+}
+
+#[test]
+fn test_http10_response_target_uri_req() {
+  let req = build_http10_request("/path?foo=bar", Some("example.com"));
+  let mut res: Response<BoxBody> = Response::builder()
+    .status(200)
+    .header("date", HTTP10_DATE)
+    .body(empty_body())
+    .unwrap();
+  let secret_key = SecretKey::from_pem(&AlgorithmName::Ed25519, EDDSA_SECRET_KEY).unwrap();
+  let public_key = PublicKey::from_pem(&AlgorithmName::Ed25519, EDDSA_PUBLIC_KEY).unwrap();
+  let covered = ["@status", "\"@target-uri\";req"];
+  let covered_components = covered
+    .iter()
+    .map(|v| HttpMessageComponentId::try_from(*v))
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+  let mut signature_params = HttpSignatureParams::try_new(&covered_components).unwrap();
+  signature_params.set_key_info(&secret_key);
+
+  res
+    .set_message_signature_sync(&signature_params, &secret_key, Some("res_sig"), Some(&req))
+    .unwrap();
+
+  let verification = res.verify_message_signature_sync(&public_key, None, Some(&req));
+  assert!(
+    verification.is_ok(),
+    "HTTP/1.0 request @target-uri;req response verification failed: {:?}",
+    verification.err()
+  );
+  assert_eq!(verification.unwrap(), "res_sig");
+}
