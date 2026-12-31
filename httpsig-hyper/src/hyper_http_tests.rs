@@ -570,6 +570,27 @@ fn test_extract_derived_components_values() {
   assert_eq!(c.to_string(), "\"@query-param\";name=\"id\": 123");
 }
 
+#[test]
+fn test_authority_omits_default_port() {
+  // RFC 9421 §2.2.3: the hostname is normalized to lowercase, and the default port is omitted
+  let cases = [
+    ("https://Example.com:443/foo", "example.com"),
+    ("http://example.com:80/foo", "example.com"),
+    ("https://[2001:db8::1]:443/foo", "[2001:db8::1]"),
+    ("https://example.com/foo", "example.com"),
+    // Not the default port of the scheme
+    ("http://example.com:443/foo", "example.com:443"),
+    ("https://example.com:80/foo", "example.com:80"),
+    ("https://example.com:8443/foo", "example.com:8443"),
+  ];
+  let id = HttpMessageComponentId::try_from("@authority").unwrap();
+  for (uri, expected) in cases {
+    let req = Request::builder().uri(uri).body(()).unwrap();
+    let c = extract_derived_component(&RequestOrResponse::Request(&req), &id).unwrap();
+    assert_eq!(c.to_string(), format!("\"@authority\": {expected}"), "{uri}");
+  }
+}
+
 // ---- RFC 9421 §2.4: @query-param;name="...";req on response ----
 
 #[tokio::test]
