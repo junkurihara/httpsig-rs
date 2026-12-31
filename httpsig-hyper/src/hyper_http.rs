@@ -791,6 +791,17 @@ fn extract_http_field<B>(req_or_res: &RequestOrResponse<B>, id: &HttpMessageComp
   HttpMessageComponent::try_from((id, field_values.as_slice())).map_err(|e| e.into())
 }
 
+/// Returns the authority of the uri, without the port if it is the default one of the scheme (RFC 9421 §2.2.3)
+fn authority_without_default_port(uri: &http::Uri) -> &str {
+  let authority = uri.authority().map(|a| a.as_str()).unwrap_or("");
+  let default_port = match uri.scheme_str() {
+    Some("http") => ":80",
+    Some("https") => ":443",
+    _ => return authority,
+  };
+  authority.strip_suffix(default_port).unwrap_or(authority)
+}
+
 /// Extract derived component from hyper http request/response
 fn extract_derived_component<B>(
   req_or_res: &RequestOrResponse<B>,
@@ -856,7 +867,7 @@ fn extract_derived_component<B>(
   let field_values: Vec<String> = match derived_id {
     DerivedComponentName::Method => vec![req_or_res.method()?.as_str().to_string()],
     DerivedComponentName::TargetUri => vec![req_or_res.uri()?.to_string()],
-    DerivedComponentName::Authority => vec![req_or_res.uri()?.authority().map(|s| s.to_string()).unwrap_or("".to_string())],
+    DerivedComponentName::Authority => vec![authority_without_default_port(req_or_res.uri()?).to_string()],
     DerivedComponentName::Scheme => vec![req_or_res.uri()?.scheme_str().unwrap_or("").to_string()],
     DerivedComponentName::RequestTarget => match *req_or_res.method()? {
       http::Method::CONNECT => vec![req_or_res.uri()?.authority().map(|s| s.to_string()).unwrap_or("".to_string())],
